@@ -402,26 +402,89 @@ function lyricDraw(gc,tms){const og=g;g=gc;try{
  d.L.forEach(l=>{l.dead=tms>=d.end-300?d.end-300:null});
  PS={letters:d.L.filter(l=>l.ch===' '||tms>=l.birth),S:d.S,textAll:false};render(tms)}finally{g=og;PS=null}}
 async function exportLyrics(){
- const st=document.getElementById('lstatus'),a=LY.audio,mime=window.MediaRecorder&&['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/webm;codecs=vp9,opus','video/webm'].find(m=>MediaRecorder.isTypeSupported(m));
- if(!mime){st.textContent='Video export is browser mein supported nahi — Chrome use karo.';return}
+ const st=document.getElementById('lstatus'),a=LY.audio;
+ if(!window.MediaRecorder){st.textContent='Ye browser video export support nahi karta — Chrome/Edge use karo.';return}
  if(busy||!LY.lines.length||!a.src){st.textContent='Pehle song aur lyrics dono upload karo.';return}
  fixT();if(!a.duration||!isFinite(a.duration)){st.textContent='Song ki duration abhi load nahi hui — thoda wait karke phir try karo.';return}
- LY.cache={};const c=document.createElement('canvas');c.width=AR.w;c.height=AR.h;const gc=c.getContext('2d'),cs=c.captureStream(30);
  let tr=[];try{tr=(a.captureStream||a.mozCaptureStream).call(a).getAudioTracks()}catch(e){tr=[]}
- if(!tr.length){st.textContent='Note: is browser mein audio track capture nahi ho pa raha — sirf video banega (Chrome me audio ke saath milega).'}
+ // agar audio track nahi mila to sirf video wala mime lo (warna codec mismatch se recorder fail ho sakta hai)
+ const ok=m=>MediaRecorder.isTypeSupported(m);
+ const mime=(tr.length
+  ?['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/webm;codecs=vp9,opus','video/webm']
+  :['video/mp4;codecs=avc1.42E01E','video/mp4','video/webm;codecs=vp9','video/webm']).find(ok);
+ if(!mime){st.textContent='Is browser mein koi supported video format nahi mila.';return}
+ // ---- Pre-warm: saari LRC line caches pehle se bana lein, taaki record ke
+ // dauran koi heavy synchronous build na ho (warna us waqt frame stall →
+ // 6s ke baad glitch/stop dikhta hai).
+ for(let k=0;k<LY.lines.length;k++){if(LY.lines[k].t==null)continue;if(!LY.cache[k])LY.cache[k]=buildLine(k)}
+ const c=document.createElement('canvas');c.width=AR.w;c.height=AR.h;
+ const gc=c.getContext('2d'),cs=c.captureStream(30);
+ // first frame draw karke canvas capture stream ko record se pehle initialize karo
+ try{gc.setTransform(1,0,0,1,0,0);gc.fillStyle='#000';gc.fillRect(0,0,AR.w,AR.h)}catch(_){}
  const rec=new MediaRecorder(new MediaStream([...cs.getVideoTracks(),...tr]),{mimeType:mime,videoBitsPerSecond:22e6}),ch=[];
- rec.ondataavailable=e=>e.data&&e.data.size&&ch.push(e.data);const done=new Promise(r=>rec.onstop=r);
- busy=true;a.pause();a.currentTime=0;LY.on=true;CK.t=0;CK.w=performance.now();
- rec.start();try{await a.play()}catch(e){rec.stop();busy=false;st.textContent='Playback start nahi hua (autoplay). Pehle ▶ dabakar music chalayein, phir Export karein.';return}
- const FPS=30,FRAME=1000/FPS,total=Math.max(1,Math.round((a.duration||0)*FPS));let f=0,fin=false;
- await new Promise(res=>{a.onended=()=>{fin=true;res()};
-  const step=()=>{if(fin)return;lyricDraw(gc,ctMs());
-   const t=cs.getVideoTracks()[0];if(t.requestFrame)t.requestFrame();
-   f++;st.textContent=`Recording full song · ${Math.round(Math.min(1,f/total)*100)}%`;
-   setTimeout(step,FRAME)};
-  step()});
- a.onended=null;rec.stop();await done;const ext=mime.includes('mp4')?'mp4':'webm';
- dl(new Blob(ch,{type:mime.split(';')[0]}),'lyrics-full-'+AR.w+'x'+AR.h+'-fullsong.'+ext);busy=false;st.textContent=`Saved ${ext.toUpperCase()} · full song · ${AR.w}×${AR.h}${tr.length?'':' (audio bin — Chrome me retry karo)'}`}
+ rec.ondataavailable=e=>{if(e.data&&e.data.size)ch.push(e.data)};
+ let stopRes;const stopped=new Promise(r=>stopRes=r);rec.onstop=()=>stopRes();rec.onerror=()=>stopRes();
+ // export ke waqt typography live screen par bhi dikhe (stuck feel door)
+ const pcv=document.getElementById('pcv');let pctx=null;
+ try{pctx=pcv&&pcv.getContext('2d')}catch(e){pctx=null}
+ busy=true;
+ // --- NAYA APProACH: typography sirf lyrics ki timestamps se render hoti hai
+ // --- (audio ke playback clock pe NAHI). Video timeline = song duration →
+ // --- end time dono ka same hota hai. Audio track alag se capture hoti hai
+ // --- taaki final file me sound aaye, lekin rendering kabhi audio ka wait
+ // --- nahi karti (agr audio buffer kare to bhi typography fast chalti rahegi).
+ LY.on=true;CK.t=0;CK.w=performance.now();
+ try{rec.start(250)}catch(e){busy=false;st.textContent='Start fail — '+e.message;return}
+ // audio play karo (sirf capture ke liye) — iska timing render pe koi asar nahi
+ a.currentTime=0;
+ a.play().catch(()=>{});
+ const FPS=30,FRAME=1000/FPS,adur=(isFinite(a.duration)&&a.duration>0)?a.duration:(LY.lines[LY.lines.length-1].t+4);
+ const N=Math.max(1,Math.round(adur*FPS));
+ let f=0,done=false,t0=0,anchored=false;
+ // VIDEO TIMELINE ko AB audio ke ASLI start (play event) pe anchor karo,
+ // taaki video ka 0 aur audio ka 0 bilkul SAME ho → perfect sync.
+ const anchor=()=>{if(!anchored){anchored=true;t0=performance.now()}};
+ a.addEventListener('play',anchor);
+ // fallback: 300ms me play event na aaye (audio fail / autoplay) to bhi shuru karo
+ setTimeout(()=>{if(!anchored)anchor()},300);
+ await new Promise(res=>{
+   const tick=now=>{
+     if(done)return;
+     if(!anchored)anchor();
+     const elapsed=now-t0;
+     const targetF=Math.min(N,Math.floor(elapsed/FRAME));
+     // Poori saari frames ka catch-up BURST mat karo (wo video ko temporarily
+     // fast bana deta hai). Sirf SABSE CURRENT frame draw karo — agar peeche
+     // pade to non-critical frames skip ho jaate hain, timeline sahi rehta hai.
+     if(targetF>f){
+       f=targetF;
+       const tms=f*FRAME;
+       try{
+         lyricDraw(gc,tms);
+         if(pctx){pctx.save();pctx.setTransform(1,0,0,1,0,0);pctx.drawImage(c,0,0);pctx.restore()}
+         const t=cs.getVideoTracks()[0];if(t.requestFrame)t.requestFrame();
+       }catch(err){}
+     }
+     st.textContent=`Recording full song · ${Math.round(Math.min(1,f/N)*100)}%`;
+     if(f>=N){done=true;res();return}
+     requestAnimationFrame(tick);
+   };
+   requestAnimationFrame(tick);
+   // safety cap — record kabhi na atke
+   setTimeout(()=>{if(!done){done=true;res()}},Math.ceil((adur||10)*1000)+5000);
+ });
+ try{rec.stop()}catch(_){}
+ try{await stopped}catch(_){}
+ try{a.removeEventListener('play',anchor)}catch(_){}
+ // audio aur player state restore
+ try{a.pause()}catch(_){}
+ busy=false;
+ if(!ch.length){st.textContent='Export fail — koi video data capture nahi hua. Chrome me retry karo.';return}
+ const blob=new Blob(ch,{type:mime.split(';')[0]});
+ if(blob.size<1024){st.textContent='Export fail — video data kaafi chhota hai. Chrome me retry karo.';return}
+ const ext=mime.includes('mp4')?'mp4':'webm';
+ dl(blob,'lyrics-full-'+AR.w+'x'+AR.h+'-fullsong.'+ext);
+ st.textContent=`Saved ${ext.toUpperCase()} · full song · ${Math.round(blob.size/1048576)} MB · ${AR.w}×${AR.h}${tr.length?'':' (audio bin — Chrome me saath milega)'}`}
 const $=id=>document.getElementById(id);
 const ready=()=>!!(LY.audio.getAttribute('src')&&LY.lines.length);
 // smooth clock: audio.currentTime is coarse, so advance with the frame clock and ease toward the real value
